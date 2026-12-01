@@ -11,6 +11,7 @@ import { recordAudit } from "../services/audit.js";
 import { LEAVE_LABEL, type LeaveType } from "../services/calendar.js";
 import { ISO_DATE, daysBetween } from "../services/dates.js";
 import { teamPerformance } from "../services/performance.js";
+import { projectReport } from "../services/projectReport.js";
 import { teamMemberIds } from "../services/scope.js";
 import { reportScope } from "../services/summaries.js";
 
@@ -146,4 +147,57 @@ reportsRouter.get("/reports/leave.csv", async (req, res) => {
     ["Person", "Email", "Type", "From", "To", "Half day", "Working days", "Status", "Decided by", "Reason"],
     leave.map((l) => [l.user.name, l.user.email, LEAVE_LABEL[l.type as LeaveType], l.startDate, l.endDate, l.halfDay ? "Yes" : "", l.days, l.status, l.approver?.name ?? "", l.reason]),
   );
+});
+
+// ---- Project-wise ----------------------------------------------------------------
+
+const projectQuery = (query: unknown) => {
+  const q = parseRange(query);
+  return { ...q, projectId: objectId.optional().parse((query as Record<string, unknown>).projectId || undefined) };
+};
+
+reportsRouter.get("/reports/projects", async (req, res) => {
+  const user = currentUser(req);
+  const q = projectQuery(req.query);
+  res.json(await projectReport(user, q.from, q.to, q.projectId));
+});
+
+/** One row per project and phase, with hours by status and who worked on it. */
+reportsRouter.get("/reports/projects.csv", async (req, res) => {
+  const user = currentUser(req);
+  const q = projectQuery(req.query);
+  const report = await projectReport(user, q.from, q.to, q.projectId);
+  await recordAudit({ actorId: user.id, action: "REPORT_EXPORT", entityType: "Report", entityId: "projects", changes: { from: q.from, to: q.to, rows: report.projects.length } });
+  const rows: unknown[][] = [];
+  for (const p of report.projects) {
+    const people = p.people.map((u) => `${u.name} (${h(u.minutes)}h)`).join("; ");
+    rows.push([p.code, p.name, p.client ?? "Internal", "All phases", h(p.minutes), h(p.verifiedMinutes), h(p.waitingMinutes), h(p.draftMinutes), p.entries, p.people.length, p.startDate ?? "", p.endDate ?? "", p.lastActivity ?? "", people]);
+    for (const ph of p.phases) {
+      rows.push([p.code, p.name, p.client ?? "Internal", ph.name, h(ph.minutes), h(ph.verifiedMinutes), h(ph.waitingMinutes), h(ph.draftMinutes), "", "", "", "", "", ""]);
+    }
+  }
+  sendCsv(
+    res,
+    `rnxa-projects_${q.from}_to_${q.to}.csv`,
+    ["Project", "Project name", "Client", "Phase", "Hours", "Verified hours", "Waiting hours", "Draft hours", "Entries", "People", "Project start", "Project end", "Last activity", "Hours by person"],
+    rows,
+  );
+});
+
+/** Timesheet grid: one row per project and person, a column per day (or week for long periods). */
+reportsRouter.get("/reports/project-timesheet.csv", async (req, res) => {
+  const user = currentUser(req);
+  const q = projectQuery(req.query);
+  const report = await projectReport(user, q.from, q.to, q.projectId);
+  await recordAudit({ actorId: user.id, action: "REPORT_EXPORT", entityType: "Report", entityId: "project-timesheet", changes: { from: q.from, to: q.to, rows: report.projects.length } });
+  const cols = report.columns.map((c) => (report.unit === "day" ? c.key : `Week of ${c.from}`));
+  const rows: unknown[][] = [];
+  for (const p of report.projects) {
+    for (const u of p.people) {
+      rows.push([p.code, p.name, u.name, ...report.columns.map((c) => (u.cells[c.key] ? h(u.cells[c.key]) : "")), h(u.minutes), h(u.verifiedMinutes)]);
+    }
+    rows.push([p.code, p.name, "Project total", ...report.columns.map((c) => (p.cells[c.key] ? h(p.cells[c.key]) : "")), h(p.minutes), h(p.verifiedMinutes)]);
+  }
+  const name = q.projectId && report.projects[0] ? `rnxa-timesheet-${report.projects[0].code}` : "rnxa-project-timesheets";
+  sendCsv(res, `${name}_${q.from}_to_${q.to}.csv`, ["Project", "Project name", "Person", ...cols, "Total hours", "Verified hours"], rows);
 });

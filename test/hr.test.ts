@@ -186,3 +186,39 @@ describe("change password", () => {
     expect(ok.status).toBe(200);
   });
 });
+
+describe("project report", () => {
+  it("totals hours per project by status, phase and person, scoped to the manager's team", async () => {
+    const lead = await makeUser("MANAGER", "Proj Lead");
+    const mine = await makeUser("EMPLOYEE", "Proj Mine", lead.id);
+    const outsider = await makeUser("EMPLOYEE", "Proj Outsider");
+    const project = await makeProject(["Design", "Build"]);
+    const [design, build] = project.phases.sort((a, b) => a.sortOrder - b.sortOrder);
+    const day = addDays(thisWeek(), -7);
+    const entry = (userId: string, phaseId: string, minutes: number, status: string, workDate = day) =>
+      prisma.timesheetEntry.create({ data: { userId, projectId: project.id, phaseId, workDate, minutes, description: "Work", status } });
+    await entry(mine.id, design.id, 120, "APPROVED");
+    await entry(mine.id, build.id, 60, "SUBMITTED", addDays(day, 1));
+    await entry(mine.id, build.id, 30, "DRAFT", addDays(day, 1));
+    await entry(mine.id, build.id, 600, "REJECTED");
+    await entry(outsider.id, build.id, 240, "APPROVED");
+
+    const api = await signIn(lead.email);
+    const range = `from=${day}&to=${addDays(day, 6)}&projectId=${project.id}`;
+    const res = await api.get(`/api/reports/projects?${range}`);
+    expect(res.status).toBe(200);
+    expect(res.body.unit).toBe("day");
+    const [p] = res.body.projects;
+    expect(p).toMatchObject({ minutes: 210, verifiedMinutes: 120, waitingMinutes: 60, draftMinutes: 30 });
+    expect(p.phases.map((ph: { name: string; minutes: number }) => [ph.name, ph.minutes])).toEqual([["Design", 120], ["Build", 90]]);
+    expect(p.people.map((u: { name: string }) => u.name)).toEqual(["Proj Mine"]);
+    expect(p.people[0].cells).toEqual({ [day]: 120, [addDays(day, 1)]: 90 });
+
+    const csv = await api.get(`/api/reports/project-timesheet.csv?${range}`);
+    expect(csv.status).toBe(200);
+    const lines = csv.text.split("\r\n");
+    expect(lines[0]).toContain(`Person,${day},`);
+    expect(lines[1]).toContain(`Proj Mine,2,1.5,`);
+    expect(lines[2]).toContain("Project total");
+  });
+});
